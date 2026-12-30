@@ -1,0 +1,30 @@
+package com.headshotpro.gaming.navigation
+
+// Complete 25-Screen Route Graph for HEADSHOT PRO
+sealed class AppRoute(val route: String) {
+    data object Splash : AppRoute("splash")
+    data object Onboarding : AppRoute("onboarding")
+    data object Login : AppRoute("login")
+    data object Register : AppRoute("register")
+    data object ForgotPassword : AppRoute("forgot_password")
+    data object Dashboard : AppRoute("dashboard")
+    data object PhoneSelection : AppRoute("phone_selection")
+    data object AutoDeviceDetection : AppRoute("auto_device_detection")
+    data object SensitivityCenter : AppRoute("sensitivity_center")
+    data object DpiCenter : AppRoute("dpi_center")
+    data object HeadshotProfiles : AppRoute("headshot_profiles")
+    data object WeaponSettings : AppRoute("weapon_settings")
+    data object ProPlayerProfiles : AppRoute("pro_player_profiles")
+    data object TrainingCenter : AppRoute("training_center")
+    data object PerformanceAnalysis : AppRoute("performance_analysis")
+    data object Favorites : AppRoute("favorites")
+    data object SavedSettings : AppRoute("saved_settings")
+    data object VipPro : AppRoute("vip_pro")
+    data object VipUltimate : AppRoute("vip_ultimate")
+    data object SubscriptionManagement : AppRoute("subscription_management")
+    data object UserAccount : AppRoute("user_account")
+    data object Notifications : AppRoute("notifications")
+    data object LanguageSelection : AppRoute("language_selection")
+    data object HelpSupport : AppRoute("help_support")
+    data object PrivacyTerms : AppRoute("privacy_terms")
+}

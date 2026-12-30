@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">HEADSHOT PRO</string>
+    <string name="app_subtitle">SENSITIVITY • DPI • PERFORMANCE</string>
+    <string name="app_tagline">PRECISION IS EVERYTHING</string>
+    <string name="detected_device">Detected Device</string>
+    <string name="disclaimer">Independent gaming utility. Not affiliated with or endorsed by Garena.</string>
+</resources>

@@ -1,0 +1,37 @@
+name: Build HEADSHOT PRO APK & AAB
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: android-app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Build debug APK
+        run: bash ./gradlew assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: headshot-pro-debug-apk
+          path: android-app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Build release AAB (unsigned)
+        run: bash ./gradlew bundleRelease --stacktrace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: headshot-pro-release-aab
+          path: android-app/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">HEADSHOT PRO</string>
+    <string name="app_subtitle">الحساسية • DPI • الأداء</string>
+    <string name="app_tagline">الدقة هي كل شيء</string>
+    <string name="detected_device">الجهاز المكتشف</string>
+    <string name="disclaimer">أداة ألعاب مستقلة. ليست تطبيقاً رسمياً من Garena.</string>
+</resources>
