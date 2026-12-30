@@ -13,6 +13,8 @@ data class SensitivityResult(
     val scope4x: Int,
     val sniperScope: Int,
     val freeLook: Int,
+    val fireButtonSizePct: Int,
+    val fireButtonPlacement: String,
     val dpiDeltaMin: Int,
     val dpiDeltaMax: Int
 )
@@ -77,7 +79,24 @@ object SensitivityCalculator {
             RangePref.MID -> 20 to 65
         }
 
+        var fb = when (playstyle) {
+            Playstyle.ONE_TAP -> 43
+            Playstyle.RUSHER -> 45
+            Playstyle.SNIPER -> 56
+            Playstyle.PRECISION -> 54
+            Playstyle.BALANCED -> 52
+        }
+        fb -= when (hudFingers) { 4 -> 2; 3 -> 1; else -> 0 }
+        val fireButtonSizePct = fb.coerceIn(38, 65)
+        val fireButtonPlacement = when (rangePref) {
+            RangePref.CLOSE -> "Lower-right (extra upward drag room)"
+            RangePref.LONG -> "Mid-lower right (steady tap position)"
+            RangePref.MID -> "Balanced lower-right thumb arc"
+        }
+
         return SensitivityResult(
+            fireButtonSizePct = fireButtonSizePct,
+            fireButtonPlacement = fireButtonPlacement,
             general = general,
             redDot = c(general * 0.91, 50),
             scope2x = c(general * 0.79, 45),
