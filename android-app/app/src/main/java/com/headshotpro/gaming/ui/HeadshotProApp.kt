@@ -34,12 +34,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.headshotpro.gaming.data.AppDatabase
+import com.headshotpro.gaming.data.RefreshRecord
+import com.headshotpro.gaming.data.SavedEntry
+import com.headshotpro.gaming.data.TrainingLog
 import com.headshotpro.gaming.domain.*
 import com.headshotpro.gaming.ui.theme.*
+import java.text.DateFormat
+import java.util.Date
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import org.json.JSONArray
-import org.json.JSONObject
 
 enum class AppTier(val label: String, val rank: Int) {
     FREE("FREE", 0),
@@ -94,18 +98,6 @@ data class WeaponPreset(
     val redDot: Int,
     val fireBtn: Int,
     val style: String
-)
-
-data class SavedEntry(
-    val name: String,
-    val result: SensitivityResult,
-    val dpi: Int
-)
-
-data class TrainingLog(
-    val hsPct: Int,
-    val accPct: Int,
-    val note: String
 )
 
 private val DEVICE_LIST = listOf(
@@ -271,6 +263,7 @@ private fun deviceFromScreen(ctx: Context, name: String): DeviceSpec {
     )
 }
 
+/** Dil ve cihaz seçimi gibi küçük tercihler. Kayıtlar veritabanındadır (AppDatabase). */
 private class AppStore(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("headshot_pro", Context.MODE_PRIVATE)
 
@@ -279,51 +272,6 @@ private class AppStore(ctx: Context) {
 
     fun device(): DeviceSpec? = DEVICE_LIST.find { it.model == prefs.getString("device", null) }
     fun setDevice(d: DeviceSpec) = prefs.edit().putString("device", d.model).apply()
-
-    private fun rows(key: String): List<JSONObject> = runCatching {
-        val a = JSONArray(prefs.getString(key, "[]"))
-        (0 until a.length()).map { a.getJSONObject(it) }
-    }.getOrDefault(emptyList())
-
-    private fun put(key: String, rows: List<JSONObject>) =
-        prefs.edit().putString(key, JSONArray(rows).toString()).apply()
-
-    fun saved(): List<SavedEntry> = rows("saved").mapNotNull { o ->
-        runCatching {
-            SavedEntry(
-                o.getString("name"),
-                SensitivityResult(
-                    general = o.getInt("g"),
-                    redDot = o.getInt("rd"),
-                    scope2x = o.getInt("s2"),
-                    scope4x = o.getInt("s4"),
-                    sniperScope = o.getInt("sn"),
-                    freeLook = o.getInt("fl"),
-                    fireButtonSizePct = o.getInt("fb"),
-                    fireButtonPlacement = o.getString("fp"),
-                    dpiDeltaMin = o.getInt("d1"),
-                    dpiDeltaMax = o.getInt("d2")
-                ),
-                o.getInt("dpi")
-            )
-        }.getOrNull()
-    }
-
-    fun setSaved(list: List<SavedEntry>) = put("saved", list.map {
-        val x = it.result
-        JSONObject().put("name", it.name).put("dpi", it.dpi)
-            .put("g", x.general).put("rd", x.redDot).put("s2", x.scope2x).put("s4", x.scope4x)
-            .put("sn", x.sniperScope).put("fl", x.freeLook).put("fb", x.fireButtonSizePct)
-            .put("fp", x.fireButtonPlacement).put("d1", x.dpiDeltaMin).put("d2", x.dpiDeltaMax)
-    })
-
-    fun logs(): List<TrainingLog> = rows("logs").map {
-        TrainingLog(it.optInt("hs"), it.optInt("acc"), it.optString("note"))
-    }
-
-    fun setLogs(list: List<TrainingLog>) = put("logs", list.take(50).map {
-        JSONObject().put("hs", it.hsPct).put("acc", it.accPct).put("note", it.note)
-    })
 }
 
 private fun copyText(ctx: Context, lang: AppLang, label: String, text: String) {
@@ -336,6 +284,7 @@ private fun copyText(ctx: Context, lang: AppLang, label: String, text: String) {
 fun HeadshotProApp(detectedDeviceName: String) {
     val ctx = LocalContext.current
     val store = remember { AppStore(ctx) }
+    val db = remember { AppDatabase.get(ctx) }
     var tab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var lang by remember { mutableStateOf(store.lang()) }
     var activeTier by rememberSaveable { mutableStateOf(AppTier.VIP_ULTIMATE) }
@@ -354,8 +303,12 @@ fun HeadshotProApp(detectedDeviceName: String) {
     var currentGeneral by rememberSaveable { mutableFloatStateOf(165f) }
     var currentDpi by rememberSaveable { mutableFloatStateOf(selectedDevice.baseDpi.toFloat()) }
 
-    val savedList = remember { mutableStateListOf<SavedEntry>().apply { addAll(store.saved()) } }
-    val trainingLogs = remember { mutableStateListOf<TrainingLog>().apply { addAll(store.logs()) } }
+    val savedList = remember { mutableStateListOf<SavedEntry>().apply { addAll(db.savedSettings()) } }
+    val trainingLogs = remember { mutableStateListOf<TrainingLog>().apply { addAll(db.trainingLogs()) } }
+    val refreshHistory = remember { mutableStateListOf<RefreshRecord>().apply { addAll(db.refreshHistory()) } }
+    val onSaveFailed: () -> Unit = {
+        Toast.makeText(ctx, pick(lang, "Kaydedilemedi. Telefonda boş yer olmayabilir.", "Could not save. Storage may be full.", "تعذّر الحفظ. قد تكون الذاكرة ممتلئة."), Toast.LENGTH_LONG).show()
+    }
 
     // Hesaplanan ilk öneri. Ekranda görünen değer aşağıdaki sensResult'tur.
     val baseResult = remember(selectedDevice, playstyle, rangePref, aimIssue, fingers, currentGeneral) {
@@ -386,10 +339,17 @@ fun HeadshotProApp(detectedDeviceName: String) {
     val previousResult = if (refreshSteps.isEmpty()) null
         else (refreshSteps.getOrNull(refreshSteps.size - 2) ?: baseResult).withValues(lockedValues)
 
+    val recordRefresh: (SensitivityResult) -> Unit = { shown ->
+        db.addRefresh("${selectedDevice.model} • $playstyle", shown)?.let {
+            refreshHistory.add(0, it)
+            if (refreshHistory.size > AppDatabase.MAX_HISTORY) refreshHistory.removeAt(refreshHistory.lastIndex)
+        }
+    }
     val onRefresh: () -> Unit = {
         if (activeTier == AppTier.FREE) {
             val alternatives = SensitivityRefresher.alternatives(baseResult, FREE_ALTERNATIVES)
             refreshSteps = if (refreshSteps.size < alternatives.size) refreshSteps + alternatives[refreshSteps.size] else emptyList()
+            recordRefresh(refreshSteps.lastOrNull() ?: baseResult)
         } else {
             val next = SensitivityRefresher.next(
                 base = baseResult,
@@ -400,6 +360,7 @@ fun HeadshotProApp(detectedDeviceName: String) {
             )
             if (next != null) {
                 refreshSteps = (refreshSteps + next).takeLast(MAX_UNDO)
+                recordRefresh(next)
             } else {
                 val msg = if (lockedValues.size == SensField.entries.size) {
                     pick(lang, "Tüm değerler kilitli. Önce birinin kilidini aç.", "Everything is locked. Unlock a value first.", "كل القيم مقفلة. افتح قفل إحداها أولاً.")
@@ -487,9 +448,11 @@ fun HeadshotProApp(detectedDeviceName: String) {
                         onGoTab = { tab = it },
                         onRefresh = onRefresh,
                         onAddLog = { hs, acc, note ->
-                            trainingLogs.add(0, TrainingLog(hs, acc, note))
-                            store.setLogs(trainingLogs)
-                            Toast.makeText(ctx, pick(lang, "Test sonucu kaydedildi!", "Test result saved!", "تم حفظ نتيجة الاختبار!"), Toast.LENGTH_SHORT).show()
+                            val log = db.addTrainingLog(hs, acc, note)
+                            if (log == null) onSaveFailed() else {
+                                trainingLogs.add(0, log)
+                                Toast.makeText(ctx, pick(lang, "Test sonucu kaydedildi!", "Test result saved!", "تم حفظ نتيجة الاختبار!"), Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onCopyAll = {
                             val txt = "HEADSHOT PRO (${selectedDevice.model})\nGeneral: ${sensResult.general}\nRed Dot: ${sensResult.redDot}\n2X: ${sensResult.scope2x}\n4X: ${sensResult.scope4x}\nSniper: ${sensResult.sniperScope}\nFree Look: ${sensResult.freeLook}\nFire Button: %${sensResult.fireButtonSizePct}\nDPI: ${selectedDevice.minDpi}-${selectedDevice.maxDpi}"
@@ -526,9 +489,11 @@ fun HeadshotProApp(detectedDeviceName: String) {
                         onCurrentGeneral = { currentGeneral = it },
                         onCurrentDpi = { currentDpi = it },
                         onSave = {
-                            savedList.add(0, SavedEntry("${selectedDevice.model} • $playstyle", sensResult, currentDpi.roundToInt()))
-                            store.setSaved(savedList)
-                            Toast.makeText(ctx, pick(lang, "Profil kaydedildi!", "Profile saved!", "تم حفظ الملف!"), Toast.LENGTH_SHORT).show()
+                            val entry = db.addSaved("${selectedDevice.model} • $playstyle", sensResult, currentDpi.roundToInt())
+                            if (entry == null) onSaveFailed() else {
+                                savedList.add(0, entry)
+                                Toast.makeText(ctx, pick(lang, "Profil kaydedildi!", "Profile saved!", "تم حفظ الملف!"), Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onCopy = {
                             val txt = "G:${sensResult.general} RD:${sensResult.redDot} 2X:${sensResult.scope2x} 4X:${sensResult.scope4x} S:${sensResult.sniperScope} FL:${sensResult.freeLook} FireBtn:%${sensResult.fireButtonSizePct}"
@@ -558,9 +523,14 @@ fun HeadshotProApp(detectedDeviceName: String) {
                         activeTier = activeTier,
                         savedList = savedList,
                         onDelete = {
-                            savedList.remove(it)
-                            store.setSaved(savedList)
+                            if (db.deleteSaved(it.id)) savedList.remove(it)
                         },
+                        history = refreshHistory,
+                        onCopyHistory = { h ->
+                            val x = h.result
+                            copyText(ctx, lang, h.title, "G:${x.general} RD:${x.redDot} 2X:${x.scope2x} 4X:${x.scope4x} S:${x.sniperScope} FL:${x.freeLook} FireBtn:%${x.fireButtonSizePct}")
+                        },
+                        onClearHistory = { if (db.clearRefreshHistory()) refreshHistory.clear() },
                         onSelectTier = {
                             activeTier = it
                             presetSteps = emptyMap()
@@ -1271,6 +1241,9 @@ private fun VipScreen(
     activeTier: AppTier,
     savedList: List<SavedEntry>,
     onDelete: (SavedEntry) -> Unit,
+    history: List<RefreshRecord>,
+    onCopyHistory: (RefreshRecord) -> Unit,
+    onClearHistory: () -> Unit,
     onSelectTier: (AppTier) -> Unit
 ) {
     LazyColumn(
@@ -1306,6 +1279,39 @@ private fun VipScreen(
                                     Icon(Icons.Default.Delete, contentDescription = t("Sil", "Delete", "حذف"), tint = TextMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        item { RefreshHistoryCard(history, onCopyHistory, onClearHistory) }
+    }
+}
+
+@Composable
+private fun RefreshHistoryCard(history: List<RefreshRecord>, onCopy: (RefreshRecord) -> Unit, onClear: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = SmokedCard), border = BorderStroke(1.dp, CardBorder), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(t("YENİLEME GEÇMİŞİ (${history.size})", "REFRESH HISTORY (${history.size})", "سجل التحديث (${history.size})"), color = VipGoldBright, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = onClear, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text(t("Temizle", "Clear", "مسح"), color = TextMuted, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (history.isEmpty()) {
+                Text(t("Yenile butonuna basınca gelen öneriler burada birikir.", "Options you get from Refresh are listed here.", "تظهر هنا الاقتراحات التي تحصل عليها عند التحديث."), color = TextMuted, fontSize = 12.sp)
+            } else {
+                val dateFormat = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+                history.forEach { h ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("G:${h.result.general} RD:${h.result.redDot} 2X:${h.result.scope2x} 4X:${h.result.scope4x} S:${h.result.sniperScope} FL:${h.result.freeLook} Fire:%${h.result.fireButtonSizePct}", color = TextPrimary, fontSize = 12.sp)
+                            Text("${h.title} • ${dateFormat.format(Date(h.createdAt))}", color = TextMuted, fontSize = 10.sp)
+                        }
+                        IconButton(onClick = { onCopy(h) }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = t("Kopyala", "Copy", "نسخ"), tint = TextMuted, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
