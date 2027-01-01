@@ -15,9 +15,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -148,6 +150,74 @@ private val WEAPONS = listOf(
 )
 
 private val LocalLang = staticCompositionLocalOf { AppLang.TR }
+
+// ---- Yenileme (Beğenmedim, Yenile) ayarları ----
+
+/** Ücretsiz pakette ilk öneriye ek olarak gösterilen hazır öneri sayısı. */
+private const val FREE_ALTERNATIVES = 2
+
+/** Geri Al ile en fazla kaç adım geriye dönülebileceği. */
+private const val MAX_UNDO = 30
+
+/** Profil ve silah kartlarında ilk değere ek olarak kaç farklı öneri olduğu. */
+private fun presetAlternatives(tier: AppTier): Int = when (tier) {
+    AppTier.FREE -> FREE_ALTERNATIVES
+    AppTier.VIP_PRO -> 5
+    AppTier.VIP_ULTIMATE -> SensitivityRefresher.MAX_ALTERNATIVES
+}
+
+private fun HsProfile.refreshed(step: Int): HsProfile {
+    if (step <= 0) return this
+    val base = SensitivityResult(general, redDot, scope2x, scope4x, sniper, freeLook, fireBtn, "", 0, 0)
+    val r = SensitivityRefresher.alternatives(base, step).last()
+    return copy(
+        general = r.general, redDot = r.redDot, scope2x = r.scope2x, scope4x = r.scope4x,
+        sniper = r.sniperScope, freeLook = r.freeLook, fireBtn = r.fireButtonSizePct
+    )
+}
+
+private fun WeaponPreset.refreshed(step: Int): WeaponPreset {
+    if (step <= 0) return this
+    val base = SensitivityResult(general, redDot, redDot, redDot, 90, redDot, fireBtn, "", 0, 0)
+    val r = SensitivityRefresher.alternatives(base, step).last()
+    return copy(general = r.general, redDot = r.redDot, fireBtn = r.fireButtonSizePct)
+}
+
+private val StepsSaver = listSaver<List<SensitivityResult>, Any>(
+    save = { list ->
+        list.flatMap {
+            listOf<Any>(
+                it.general, it.redDot, it.scope2x, it.scope4x, it.sniperScope, it.freeLook,
+                it.fireButtonSizePct, it.fireButtonPlacement, it.dpiDeltaMin, it.dpiDeltaMax
+            )
+        }
+    },
+    restore = { flat ->
+        flat.chunked(10).map {
+            SensitivityResult(
+                it[0] as Int, it[1] as Int, it[2] as Int, it[3] as Int, it[4] as Int, it[5] as Int,
+                it[6] as Int, it[7] as String, it[8] as Int, it[9] as Int
+            )
+        }
+    }
+)
+
+private val LocksSaver = listSaver<Map<SensField, Int>, Int>(
+    save = { m -> m.flatMap { listOf(it.key.ordinal, it.value) } },
+    restore = { flat -> flat.chunked(2).associate { SensField.entries[it[0]] to it[1] } }
+)
+
+private fun tierAccent(tier: AppTier): Color = when (tier) {
+    AppTier.FREE -> CardBorder
+    AppTier.VIP_PRO -> CrimsonAccent
+    AppTier.VIP_ULTIMATE -> VipGold
+}
+
+private fun tierCardColor(tier: AppTier): Color = when (tier) {
+    AppTier.FREE -> SmokedCard
+    AppTier.VIP_PRO -> ProCard
+    AppTier.VIP_ULTIMATE -> UltimateCard
+}
 
 private fun pick(lang: AppLang, tr: String, en: String, ar: String): String = when (lang) {
     AppLang.TR -> tr
@@ -287,7 +357,8 @@ fun HeadshotProApp(detectedDeviceName: String) {
     val savedList = remember { mutableStateListOf<SavedEntry>().apply { addAll(store.saved()) } }
     val trainingLogs = remember { mutableStateListOf<TrainingLog>().apply { addAll(store.logs()) } }
 
-    val sensResult = remember(selectedDevice, playstyle, rangePref, aimIssue, fingers, currentGeneral) {
+    // Hesaplanan ilk öneri. Ekranda görünen değer aşağıdaki sensResult'tur.
+    val baseResult = remember(selectedDevice, playstyle, rangePref, aimIssue, fingers, currentGeneral) {
         SensitivityCalculator.compute(
             refreshRateHz = selectedDevice.hz,
             screenSizeInches = selectedDevice.sizeInches,
@@ -298,6 +369,49 @@ fun HeadshotProApp(detectedDeviceName: String) {
             currentGeneral = currentGeneral.roundToInt(),
             maxLimit = 200
         )
+    }
+
+    // Yenileme: her basış bir adım ekler, Geri Al son adımı siler.
+    // Cihaz, oyun tarzı veya paket değişince öneriler baştan başlar.
+    var refreshSteps by rememberSaveable(
+        selectedDevice, playstyle, rangePref, aimIssue, fingers, currentGeneral, activeTier,
+        stateSaver = StepsSaver
+    ) { mutableStateOf(emptyList()) }
+    var lockedValues by rememberSaveable(activeTier, stateSaver = LocksSaver) { mutableStateOf(emptyMap()) }
+    var refreshGoal by rememberSaveable { mutableStateOf(RefreshGoal.MIXED) }
+    var refreshStrength by rememberSaveable { mutableStateOf(RefreshStrength.MEDIUM) }
+    var presetSteps by rememberSaveable { mutableStateOf(mapOf<String, Int>()) }
+
+    val sensResult = (refreshSteps.lastOrNull() ?: baseResult).withValues(lockedValues)
+    val previousResult = if (refreshSteps.isEmpty()) null
+        else (refreshSteps.getOrNull(refreshSteps.size - 2) ?: baseResult).withValues(lockedValues)
+
+    val onRefresh: () -> Unit = {
+        if (activeTier == AppTier.FREE) {
+            val alternatives = SensitivityRefresher.alternatives(baseResult, FREE_ALTERNATIVES)
+            refreshSteps = if (refreshSteps.size < alternatives.size) refreshSteps + alternatives[refreshSteps.size] else emptyList()
+        } else {
+            val next = SensitivityRefresher.next(
+                base = baseResult,
+                current = sensResult,
+                goal = refreshGoal,
+                strength = if (activeTier == AppTier.VIP_ULTIMATE) refreshStrength else RefreshStrength.MEDIUM,
+                locked = lockedValues.keys
+            )
+            if (next != null) {
+                refreshSteps = (refreshSteps + next).takeLast(MAX_UNDO)
+            } else {
+                val msg = if (lockedValues.size == SensField.entries.size) {
+                    pick(lang, "Tüm değerler kilitli. Önce birinin kilidini aç.", "Everything is locked. Unlock a value first.", "كل القيم مقفلة. افتح قفل إحداها أولاً.")
+                } else {
+                    pick(lang, "Bu yönde son sınıra geldin. Başka bir seçenek dene.", "You reached the limit. Try another option.", "وصلت إلى الحد الأقصى. جرّب خياراً آخر.")
+                }
+                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val onRefreshPreset: (String) -> Unit = { key ->
+        presetSteps = presetSteps + (key to ((presetSteps[key] ?: 0) + 1) % (presetAlternatives(activeTier) + 1))
     }
 
     val dir = if (lang.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -371,6 +485,7 @@ fun HeadshotProApp(detectedDeviceName: String) {
                         logs = trainingLogs,
                         onOpenDevices = { showDevicePicker = true },
                         onGoTab = { tab = it },
+                        onRefresh = onRefresh,
                         onAddLog = { hs, acc, note ->
                             trainingLogs.add(0, TrainingLog(hs, acc, note))
                             store.setLogs(trainingLogs)
@@ -384,6 +499,20 @@ fun HeadshotProApp(detectedDeviceName: String) {
                     MainTab.SENS -> SensitivityScreen(
                         device = selectedDevice,
                         result = sensResult,
+                        previous = previousResult,
+                        tier = activeTier,
+                        stepCount = refreshSteps.size,
+                        goal = refreshGoal,
+                        strength = refreshStrength,
+                        locked = lockedValues.keys,
+                        onRefresh = onRefresh,
+                        onUndo = { refreshSteps = refreshSteps.dropLast(1) },
+                        onGoal = { refreshGoal = it },
+                        onStrength = { refreshStrength = it },
+                        onToggleLock = { f ->
+                            lockedValues = if (f in lockedValues) lockedValues - f else lockedValues + (f to sensResult.valueOf(f))
+                        },
+                        onUpgrade = { tab = MainTab.VIP },
                         playstyle = playstyle,
                         rangePref = rangePref,
                         aimIssue = aimIssue,
@@ -408,6 +537,8 @@ fun HeadshotProApp(detectedDeviceName: String) {
                     )
                     MainTab.PROFILES -> ProfilesScreen(
                         activeTier = activeTier,
+                        steps = presetSteps,
+                        onRefreshProfile = { onRefreshPreset("p:${it.name}") },
                         onUpgrade = { tab = MainTab.VIP },
                         onCopyProfile = { p ->
                             val txt = "${p.name} — G:${p.general} RD:${p.redDot} 2X:${p.scope2x} 4X:${p.scope4x} S:${p.sniper} FL:${p.freeLook} FireBtn:%${p.fireBtn}"
@@ -416,6 +547,8 @@ fun HeadshotProApp(detectedDeviceName: String) {
                     )
                     MainTab.WEAPONS -> WeaponsScreen(
                         activeTier = activeTier,
+                        steps = presetSteps,
+                        onRefreshWeapon = { onRefreshPreset("w:${it.name}") },
                         onUpgrade = { tab = MainTab.VIP },
                         onCopyWeapon = { w ->
                             copyText(ctx, lang, w.name, "${w.name} — G:${w.general} RD:${w.redDot} FireBtn:%${w.fireBtn}")
@@ -430,6 +563,7 @@ fun HeadshotProApp(detectedDeviceName: String) {
                         },
                         onSelectTier = {
                             activeTier = it
+                            presetSteps = emptyMap()
                             Toast.makeText(ctx, "${it.label} " + pick(lang, "önizleme aktif!", "preview active!", "معاينة مفعّلة!"), Toast.LENGTH_SHORT).show()
                         }
                     )
@@ -544,6 +678,7 @@ private fun DashboardScreen(
     logs: List<TrainingLog>,
     onOpenDevices: () -> Unit,
     onGoTab: (MainTab) -> Unit,
+    onRefresh: () -> Unit,
     onAddLog: (Int, Int, String) -> Unit,
     onCopyAll: () -> Unit
 ) {
@@ -601,7 +736,14 @@ private fun DashboardScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(t("HAZIR AYAR ÖZETİ", "SETTINGS SUMMARY", "ملخص الإعدادات"), color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Text(t("Kayıtlı: $savedCount", "Saved: $savedCount", "المحفوظ: $savedCount"), color = TextMuted, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(t("Kayıtlı: $savedCount", "Saved: $savedCount", "المحفوظ: $savedCount"), color = TextMuted, fontSize = 11.sp)
+                            TextButton(onClick = onRefresh, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = VipGoldBright, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(t("Yenile", "Refresh", "تحديث"), color = VipGoldBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                     SensBar("General", result.general)
                     SensBar("Red Dot", result.redDot)
@@ -696,6 +838,18 @@ private fun DashboardScreen(
 private fun SensitivityScreen(
     device: DeviceSpec,
     result: SensitivityResult,
+    previous: SensitivityResult?,
+    tier: AppTier,
+    stepCount: Int,
+    goal: RefreshGoal,
+    strength: RefreshStrength,
+    locked: Set<SensField>,
+    onRefresh: () -> Unit,
+    onUndo: () -> Unit,
+    onGoal: (RefreshGoal) -> Unit,
+    onStrength: (RefreshStrength) -> Unit,
+    onToggleLock: (SensField) -> Unit,
+    onUpgrade: () -> Unit,
     playstyle: Playstyle,
     rangePref: RangePref,
     aimIssue: AimIssue,
@@ -776,19 +930,48 @@ private fun SensitivityScreen(
             Card(colors = CardDefaults.cardColors(containerColor = SmokedCard), border = BorderStroke(1.dp, VipGold.copy(alpha = 0.7f)), shape = RoundedCornerShape(16.dp)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(t("HESAPLANAN SONUÇ", "CALCULATED RESULT", "النتيجة المحسوبة"), color = VipGoldBright, fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
-                    SensBar("General", result.general)
-                    SensBar("Red Dot", result.redDot)
-                    SensBar("2X Scope", result.scope2x)
-                    SensBar("4X Scope", result.scope4x)
-                    SensBar("Sniper Scope", result.sniperScope)
-                    SensBar("Free Look", result.freeLook)
+                    val showChange = tier != AppTier.FREE
+                    val canLock = tier == AppTier.VIP_ULTIMATE
+                    listOf(
+                        "General" to SensField.GENERAL,
+                        "Red Dot" to SensField.RED_DOT,
+                        "2X Scope" to SensField.SCOPE_2X,
+                        "4X Scope" to SensField.SCOPE_4X,
+                        "Sniper Scope" to SensField.SNIPER,
+                        "Free Look" to SensField.FREE_LOOK
+                    ).forEach { (label, field) ->
+                        val value = result.valueOf(field)
+                        SensBar(
+                            label = label,
+                            value = value,
+                            change = if (showChange && previous != null) value - previous.valueOf(field) else 0,
+                            locked = field in locked,
+                            onToggleLock = if (canLock) ({ onToggleLock(field) }) else null
+                        )
+                    }
                     Spacer(Modifier.height(4.dp))
                     Surface(color = Color(0xFF2B220B), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Text("${t("Ateş Tuşu Boyutu", "Fire Button Size", "حجم زر الإطلاق")}: %${result.fireButtonSizePct}", color = VipGoldBright, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
-                            Text(placementText(result.fireButtonPlacement), color = TextPrimary, fontSize = 11.sp)
+                        Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${t("Ateş Tuşu Boyutu", "Fire Button Size", "حجم زر الإطلاق")}: %${result.fireButtonSizePct}", color = VipGoldBright, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                                Text(placementText(result.fireButtonPlacement), color = TextPrimary, fontSize = 11.sp)
+                            }
+                            if (canLock) {
+                                LockButton(SensField.FIRE_BUTTON in locked) { onToggleLock(SensField.FIRE_BUTTON) }
+                            }
                         }
                     }
+                    RefreshPanel(
+                        tier = tier,
+                        stepCount = stepCount,
+                        goal = goal,
+                        strength = strength,
+                        onRefresh = onRefresh,
+                        onUndo = onUndo,
+                        onGoal = onGoal,
+                        onStrength = onStrength,
+                        onUpgrade = onUpgrade
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                         Button(onClick = onSave, colors = ButtonDefaults.buttonColors(containerColor = CrimsonAccent), modifier = Modifier.weight(1f)) {
                             Text(t("Kaydet", "Save", "حفظ"), fontWeight = FontWeight.Bold)
@@ -810,9 +993,159 @@ private fun SensitivityScreen(
     }
 }
 
+/** "Beğenmedim, Yenile" bölümü. Her pakette farklı çalışır. */
+@Composable
+private fun RefreshPanel(
+    tier: AppTier,
+    stepCount: Int,
+    goal: RefreshGoal,
+    strength: RefreshStrength,
+    onRefresh: () -> Unit,
+    onUndo: () -> Unit,
+    onGoal: (RefreshGoal) -> Unit,
+    onStrength: (RefreshStrength) -> Unit,
+    onUpgrade: () -> Unit
+) {
+    val isFree = tier == AppTier.FREE
+    val isUltimate = tier == AppTier.VIP_ULTIMATE
+    Surface(
+        color = if (isFree) CharcoalSurface else tierCardColor(tier),
+        border = BorderStroke(1.dp, tierAccent(tier)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(t("BEĞENMEDİN Mİ?", "DON'T LIKE IT?", "لم تعجبك؟"), color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                if (isFree) {
+                    Text("${t("Öneri", "Option", "اقتراح")} ${stepCount + 1}/${FREE_ALTERNATIVES + 1}", color = TextMuted, fontSize = 11.sp)
+                } else {
+                    TierBadge(tier)
+                }
+            }
+
+            if (!isFree) {
+                Text(t("Nasıl değişsin?", "How should it change?", "كيف تريد التغيير؟"), color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        RefreshGoal.MIXED to t("Karışık", "Mixed", "منوّع"),
+                        RefreshGoal.FASTER to t("Hızlı", "Faster", "أسرع"),
+                        RefreshGoal.SLOWER to t("Yavaş", "Slower", "أبطأ"),
+                        RefreshGoal.STEADIER to t("Sabit", "Steadier", "أثبت")
+                    ).forEach { (g, lbl) ->
+                        ChipToggle(lbl, goal == g, Modifier.weight(1f)) { onGoal(g) }
+                    }
+                }
+            }
+
+            if (isUltimate) {
+                Text(t("Ne kadar değişsin?", "How much?", "ما مقدار التغيير؟"), color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        RefreshStrength.SMALL to t("Az", "A little", "قليلاً"),
+                        RefreshStrength.MEDIUM to t("Orta", "Medium", "متوسط"),
+                        RefreshStrength.LARGE to t("Çok", "A lot", "كثيراً")
+                    ).forEach { (st, lbl) ->
+                        ChipToggle(lbl, strength == st, Modifier.weight(1f)) { onStrength(st) }
+                    }
+                }
+                Text(
+                    t("Beğendiğin değerin yanındaki kilide dokun. O değer aynı kalır, sadece diğerleri yenilenir.", "Tap the lock next to a value you like. It stays the same and only the others refresh.", "اضغط على القفل بجانب القيمة التي تعجبك. تبقى كما هي ويتغيّر الباقي فقط."),
+                    color = VipGold, fontSize = 11.sp
+                )
+            }
+
+            Button(
+                onClick = onRefresh,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isUltimate) VipGold else CrimsonAccent,
+                    contentColor = if (isUltimate) ObsidianBlack else Color.White
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(t("Beğenmedim, Yenile", "Refresh", "لم تعجبني، غيّرها"), fontWeight = FontWeight.Bold)
+            }
+            if (!isFree) {
+                OutlinedButton(
+                    onClick = onUndo,
+                    enabled = stepCount > 0,
+                    border = BorderStroke(1.dp, if (stepCount > 0) tierAccent(tier) else CardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val undoColor = if (stepCount > 0) TextPrimary else TextMuted
+                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, tint = undoColor, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(t("Geri Al", "Undo", "تراجع"), color = undoColor, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (!isUltimate) {
+                Text(
+                    if (isFree) t("VIP PRO: hızlı / yavaş / sabit seç, geri al. ULTIMATE: beğendiğin değeri kilitle.", "VIP PRO: choose faster / slower / steadier, undo. ULTIMATE: lock the values you like.", "VIP PRO: اختر أسرع / أبطأ / أثبت مع التراجع. ULTIMATE: ثبّت القيم التي تعجبك.")
+                    else t("ULTIMATE ile beğendiğin değeri kilitle, sadece diğerlerini yenile.", "With ULTIMATE, lock the values you like and refresh only the rest.", "مع ULTIMATE ثبّت القيم التي تعجبك وغيّر الباقي فقط."),
+                    color = VipGold,
+                    fontSize = 11.sp,
+                    modifier = Modifier.fillMaxWidth().clickable { onUpgrade() }.padding(vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TierBadge(tier: AppTier) {
+    Surface(
+        color = when (tier) {
+            AppTier.FREE -> Color(0xFF262632)
+            AppTier.VIP_PRO -> Color(0xFF3A0E13)
+            AppTier.VIP_ULTIMATE -> VipGold
+        },
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val textColor = when (tier) {
+                AppTier.FREE -> TextMuted
+                AppTier.VIP_PRO -> ProBadgeText
+                AppTier.VIP_ULTIMATE -> ObsidianBlack
+            }
+            if (tier != AppTier.FREE) {
+                Icon(
+                    if (tier == AppTier.VIP_ULTIMATE) Icons.Default.WorkspacePremium else Icons.Default.Bolt,
+                    contentDescription = null,
+                    tint = textColor,
+                    modifier = Modifier.size(12.dp)
+                )
+                Spacer(Modifier.width(3.dp))
+            }
+            Text(
+                if (tier == AppTier.VIP_ULTIMATE) "ULTIMATE" else tier.label,
+                color = textColor,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun LockButton(locked: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(36.dp)) {
+        Icon(
+            if (locked) Icons.Default.Lock else Icons.Default.LockOpen,
+            contentDescription = if (locked) t("Kilidi aç", "Unlock", "فتح القفل") else t("Kilitle", "Lock", "قفل"),
+            tint = if (locked) VipGoldBright else TextMuted,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
 @Composable
 private fun ProfilesScreen(
     activeTier: AppTier,
+    steps: Map<String, Int>,
+    onRefreshProfile: (HsProfile) -> Unit,
     onUpgrade: () -> Unit,
     onCopyProfile: (HsProfile) -> Unit
 ) {
@@ -825,11 +1158,13 @@ private fun ProfilesScreen(
             Text(t("HEADSHOT PROFILLERİ (8)", "HEADSHOT PROFILES (8)", "ملفات الهيدشوت (8)"), color = TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
             Text(t("Hilesiz, cihaz uyumlu drag & kontrol kalibrasyonları", "Cheat-free drag & control presets", "إعدادات سحب وتحكم بدون غش"), color = TextMuted, fontSize = 12.sp)
         }
-        items(HS_PROFILES) { p ->
+        items(HS_PROFILES) { original ->
+            val step = steps["p:${original.name}"] ?: 0
+            val p = original.refreshed(step)
             val unlocked = activeTier.rank >= p.minTier.rank
             Card(
-                colors = CardDefaults.cardColors(containerColor = SmokedCard),
-                border = BorderStroke(1.dp, if (p.minTier == AppTier.VIP_ULTIMATE) VipGold else CardBorder),
+                colors = CardDefaults.cardColors(containerColor = tierCardColor(p.minTier)),
+                border = BorderStroke(if (p.minTier == AppTier.VIP_ULTIMATE) 2.dp else 1.dp, tierAccent(p.minTier)),
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
@@ -838,18 +1173,7 @@ private fun ProfilesScreen(
                             Text(p.name, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             Text("${useCaseText(p)} • ${t("Öneri", "Suggested", "المقترح")} ${p.minHz}Hz+", color = TextMuted, fontSize = 11.sp)
                         }
-                        Surface(
-                            color = if (p.minTier == AppTier.FREE) Color(0xFF262632) else Color(0xFF2B220B),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                if (p.minTier == AppTier.VIP_ULTIMATE) "ULTIMATE" else p.minTier.label,
-                                color = if (p.minTier == AppTier.FREE) TextMuted else VipGoldBright,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
+                        TierBadge(p.minTier)
                     }
                     Spacer(Modifier.height(8.dp))
                     if (unlocked) {
@@ -857,8 +1181,15 @@ private fun ProfilesScreen(
                         Spacer(Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("${t("Ateş Tuşu", "Fire Button", "زر الإطلاق")}: %${p.fireBtn}", color = VipGoldBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            TextButton(onClick = { onCopyProfile(p) }) {
-                                Text(t("Kopyala", "Copy", "نسخ"), color = TextPrimary, fontSize = 12.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { onRefreshProfile(original) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = VipGoldBright, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("${t("Yenile", "Refresh", "تحديث")} ${step + 1}/${presetAlternatives(activeTier) + 1}", color = VipGoldBright, fontSize = 12.sp)
+                                }
+                                TextButton(onClick = { onCopyProfile(p) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text(t("Kopyala", "Copy", "نسخ"), color = TextPrimary, fontSize = 12.sp)
+                                }
                             }
                         }
                     } else {
@@ -875,6 +1206,8 @@ private fun ProfilesScreen(
 @Composable
 private fun WeaponsScreen(
     activeTier: AppTier,
+    steps: Map<String, Int>,
+    onRefreshWeapon: (WeaponPreset) -> Unit,
     onUpgrade: () -> Unit,
     onCopyWeapon: (WeaponPreset) -> Unit
 ) {
@@ -887,9 +1220,15 @@ private fun WeaponsScreen(
             Text(t("SİLAH MERKEZİ", "WEAPON CENTER", "مركز الأسلحة"), color = TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
             Text("SMG • Shotgun • Assault Rifle • Sniper • Pistol", color = TextMuted, fontSize = 12.sp)
         }
-        items(WEAPONS) { w ->
+        items(WEAPONS) { original ->
+            val step = steps["w:${original.name}"] ?: 0
+            val w = original.refreshed(step)
             val unlocked = activeTier.rank >= w.minTier.rank
-            Card(colors = CardDefaults.cardColors(containerColor = SmokedCard), border = BorderStroke(1.dp, CardBorder), shape = RoundedCornerShape(14.dp)) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = tierCardColor(w.minTier)),
+                border = BorderStroke(if (w.minTier == AppTier.VIP_ULTIMATE) 2.dp else 1.dp, tierAccent(w.minTier)),
+                shape = RoundedCornerShape(14.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -897,7 +1236,13 @@ private fun WeaponsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("${w.name}  (${w.category})", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text(w.style, color = TextMuted, fontSize = 11.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(w.style, color = TextMuted, fontSize = 11.sp)
+                            if (w.minTier != AppTier.FREE) {
+                                Spacer(Modifier.width(8.dp))
+                                TierBadge(w.minTier)
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         if (unlocked) {
                             Text("General: ${w.general} • Red Dot: ${w.redDot} • ${t("Ateş Tuşu", "Fire Button", "زر الإطلاق")}: %${w.fireBtn}", color = VipGoldBright, fontSize = 12.sp)
@@ -906,6 +1251,9 @@ private fun WeaponsScreen(
                         }
                     }
                     if (unlocked) {
+                        IconButton(onClick = { onRefreshWeapon(original) }) {
+                            Icon(Icons.Default.Refresh, contentDescription = t("Yenile", "Refresh", "تحديث"), tint = VipGoldBright)
+                        }
                         IconButton(onClick = { onCopyWeapon(w) }) {
                             Icon(Icons.Default.ContentCopy, contentDescription = t("Kopyala", "Copy", "نسخ"), tint = TextPrimary)
                         }
@@ -935,13 +1283,13 @@ private fun VipScreen(
             Text(t("Test için paketler arası anlık geçiş yapabilirsin", "You can switch plans freely for testing", "يمكنك التبديل بين الباقات للتجربة"), color = TextMuted, fontSize = 12.sp)
         }
         item {
-            TierCard("FREE", "$0", t("Temel hassasiyet, 2 profil, 4 silah", "Basic sensitivity, 2 profiles, 4 weapons", "حساسية أساسية، ملفان، 4 أسلحة"), activeTier == AppTier.FREE, CardBorder) { onSelectTier(AppTier.FREE) }
+            TierCard("FREE", "$0", t("Temel hassasiyet, 2 profil, 4 silah, 3 hazır öneri", "Basic sensitivity, 2 profiles, 4 weapons, 3 ready options", "حساسية أساسية، ملفان، 4 أسلحة، 3 اقتراحات جاهزة"), activeTier == AppTier.FREE, CardBorder) { onSelectTier(AppTier.FREE) }
         }
         item {
-            TierCard("VIP PRO", "$2.99 / ${t("ay", "mo", "شهر")}", t("6 gelişmiş profil, 7 silah, DPI önerileri, reklamsız", "6 profiles, 7 weapons, DPI tips, no ads", "6 ملفات، 7 أسلحة، نصائح DPI، بدون إعلانات"), activeTier == AppTier.VIP_PRO, CrimsonAccent) { onSelectTier(AppTier.VIP_PRO) }
+            TierCard("VIP PRO", "$2.99 / ${t("ay", "mo", "شهر")}", t("6 gelişmiş profil, 7 silah, hızlı / yavaş / sabit seçerek yenileme, geri alma", "6 profiles, 7 weapons, faster / slower / steadier refresh, undo", "6 ملفات، 7 أسلحة، تحديث أسرع / أبطأ / أثبت، مع التراجع"), activeTier == AppTier.VIP_PRO, CrimsonAccent) { onSelectTier(AppTier.VIP_PRO) }
         }
         item {
-            TierCard("VIP ULTIMATE", "$4.99 / ${t("ay", "mo", "شهر")}", t("Tüm 8 profil, kişiselleştirilmiş motor, AWM Pro, sınırsız kayıt", "All 8 profiles, custom engine, AWM Pro, unlimited saves", "كل الملفات الثمانية، محرك مخصص، AWM Pro، حفظ غير محدود"), activeTier == AppTier.VIP_ULTIMATE, VipGold) { onSelectTier(AppTier.VIP_ULTIMATE) }
+            TierCard("VIP ULTIMATE", "$4.99 / ${t("ay", "mo", "شهر")}", t("Tüm 8 profil, 8 silah, beğendiğin değeri kilitleme, değişim miktarını seçme, profil başına 12 öneri", "All 8 profiles, 8 weapons, lock the values you like, choose how much to change, 12 options per profile", "كل الملفات الثمانية، 8 أسلحة، تثبيت القيم، اختيار مقدار التغيير، 12 اقتراحاً لكل ملف"), activeTier == AppTier.VIP_ULTIMATE, VipGold) { onSelectTier(AppTier.VIP_ULTIMATE) }
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = SmokedCard), border = BorderStroke(1.dp, CardBorder), shape = RoundedCornerShape(14.dp)) {
@@ -1010,11 +1358,24 @@ private fun QuickActionCard(title: String, sub: String, icon: ImageVector, modif
 }
 
 @Composable
-private fun SensBar(label: String, value: Int) {
+private fun SensBar(
+    label: String,
+    value: Int,
+    change: Int = 0,
+    locked: Boolean = false,
+    onToggleLock: (() -> Unit)? = null
+) {
     Column {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Text("$value / 200", color = CrimsonGlow, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (change != 0) {
+                    Text(if (change > 0) "▲$change" else "▼${-change}", color = if (change > 0) SuccessGreen else VipGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text("$value / 200", color = if (locked) VipGoldBright else CrimsonGlow, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                if (onToggleLock != null) LockButton(locked, onToggleLock)
+            }
         }
         Spacer(Modifier.height(3.dp))
         LinearProgressIndicator(
